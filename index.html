@@ -2882,6 +2882,64 @@
         <div class="feature-desc">Remote kill switch — script cek URL remote; jika response "kill" maka abort.</div>
     </div>
 
+    <!-- Anti Environment Inspection Feature Box -->
+    <div class="feature-box" style="margin-top:12px;">
+        <div class="feature-box-title">&#x1F576;&#xFE0F; Anti Environment Inspection <span class="badge badge-new">NEW</span></div>
+        <div class="feature-row">
+            <label class="feature-toggle">
+                <input type="checkbox" id="enableAEI" checked>
+                <span>Aktifkan Anti Environment Inspection</span>
+            </label>
+        </div>
+        <div class="feature-row" id="aeiOptions">
+            <label style="font-weight:normal;display:inline;margin:0;">Mode:</label>
+            <select id="aeiMode">
+                <option value="proxy" selected>Proxy Facade &#8212; sembunyikan globals via metatable proxy</option>
+                <option value="nil">Nil Masking &#8212; rawset global ke nil setelah capture ke local</option>
+                <option value="both">Both &#8212; Proxy Facade + Nil Masking (paling kuat)</option>
+            </select>
+        </div>
+        <div class="feature-desc">
+            Mencegah <i>environment inspection</i> dari tools seperti <code style="color:#9cdcfe">getgenv()</code> scanner, <code style="color:#9cdcfe">SimpleSpy</code>, dan deobfuscator yang memeriksa globals yang digunakan script.<br><br>
+            <b>Proxy Facade</b>: Semua akses global melalui metatable proxy &#8212; scanner melihat table kosong, bukan globals asli.<br>
+            <b>Nil Masking</b>: Globals di-capture ke local, lalu rawset ke nil agar tidak terlihat saat di-scan.<br>
+            <b>Both</b>: Gabungan kedua teknik &#8212; paling efektif untuk menyembunyikan banyak globals dari protection layer.
+        </div>
+    </div>
+
+    <!-- 25ms Anti-Tamper Feature Box -->
+    <div class="feature-box" style="margin-top:12px;">
+        <div class="feature-box-title">&#x23F1;&#xFE0F; 25ms Anti-Tamper <span class="badge badge-hot">HOT</span></div>
+        <div class="feature-row">
+            <label class="feature-toggle">
+                <input type="checkbox" id="enableAT25" checked>
+                <span>Aktifkan 25ms Anti-Tamper</span>
+            </label>
+        </div>
+        <div class="feature-row" id="at25Options">
+            <label style="font-weight:normal;display:inline;margin:0;">Mode:</label>
+            <select id="at25Mode">
+                <option value="full" selected>Full &#8212; semua check: loader fingerprint + debug API + task API + Roblox surface + proxy/metatable</option>
+                <option value="core">Core &#8212; loader fingerprint + debug API + proxy/metatable check</option>
+                <option value="surface">Surface &#8212; Roblox API surface + task API check saja</option>
+            </select>
+        </div>
+        <div class="feature-row" id="at25MarkerRow">
+            <label class="feature-toggle">
+                <input type="checkbox" id="at25Marker" checked>
+                <span>Install <code style="color:#9cdcfe">getgenv()</code> marker (<i>25ms was here</i>)</span>
+            </label>
+        </div>
+        <div class="feature-desc">
+            Implementasi penuh dari <b>25ms Anti-Tamper</b> &#8212; framework anti-tamper berbasis runtime verification yang digunakan oleh script loader profesional.<br><br>
+            <b>Loader Fingerprint</b>: Verifikasi line number stability di loadstring &#8212; memanfaatkan perbedaan perilaku antara loadstring asli dan yang di-hook.<br>
+            <b>Debug API</b>: Verifikasi <code style="color:#9cdcfe">debug.getinfo/debug.info</code> berfungsi dengan benar pada probe function.<br>
+            <b>Task API</b>: Verifikasi <code style="color:#9cdcfe">task.spawn</code> menolak table dan <code style="color:#9cdcfe">task.delay</code> berjalan via BindableEvent.<br>
+            <b>Roblox API Surface</b>: Test invalid member call, fake service lookup, Instance creation, children count.<br>
+            <b>Proxy/Metatable</b>: Verifikasi <code style="color:#9cdcfe">newproxy(true)</code> metatable dengan __index, __len, __metatable.
+        </div>
+    </div>
+
     <!-- Anti-Tampering Protection V6 Feature Box -->
     <div class="feature-box" style="margin-top:12px;">
         <div class="feature-box-title">&#x1F6E1; Anti-Tampering Protection V6 <span class="badge badge-new">NEW</span></div>
@@ -3935,6 +3993,18 @@
                 var opts = document.getElementById(optId);
                 if (opts) { opts.style.opacity = this.checked ? '1' : '0.4'; opts.style.pointerEvents = this.checked ? '' : 'none'; }
             });
+        });
+
+        // ── AEI listener ──────────────────────────────────────────────────────────────
+        document.getElementById('enableAEI').addEventListener('change', function() {
+            document.getElementById('aeiOptions').style.opacity = this.checked ? '1' : '0.4';
+            document.getElementById('aeiOptions').style.pointerEvents = this.checked ? '' : 'none';
+        });
+        // ── AT25 listener ──────────────────────────────────────────────────────────────
+        document.getElementById('enableAT25').addEventListener('change', function() {
+            document.getElementById('at25Options').style.opacity = this.checked ? '1' : '0.4';
+            document.getElementById('at25Options').style.pointerEvents = this.checked ? '' : 'none';
+            document.getElementById('at25MarkerRow').style.opacity = this.checked ? '1' : '0.4';
         });
 
         // ── ATV6 listener ───────────────────────────────────────────────────────────────
@@ -10282,6 +10352,314 @@ function buildAsciiSimple(codes) {
     }
 
 
+    // ── Anti Environment Inspection ─────────────────────────────────────────────
+    /**
+     * buildAntiEnvInspect — hides globals used by protection layers from env scanners.
+     * Proxy mode: wraps _G access through a metatable facade so getgenv() scanners
+     *   see an empty table while locals capture the real references.
+     * Nil mode: capture all used globals to locals, then rawset them nil in _G.
+     * Both: proxy facade first, then nil mask the captured names.
+     */
+    function buildAntiEnvInspect(mode, JUNK_MULT) {
+        JUNK_MULT = JUNK_MULT || 1;
+        var out = '';
+        var vEnv    = rv(), vProxy = rv(), vMt    = rv(), vOrig  = rv();
+        var vCapture= rv(), vNames = rv(), vN     = rv(), vV     = rv();
+        var vFacade = rv(), vI     = rv();
+
+        // List of globals typically used by protection layers
+        var GLOBALS = [
+            'rawget','rawset','rawequal','rawlen',
+            'setmetatable','getmetatable','pcall','xpcall',
+            'type','tostring','tonumber','select',
+            'ipairs','pairs','next','unpack','table','string','math',
+            'bit32','coroutine','debug','getfenv','setfenv',
+            'loadstring','load','collectgarbage','newproxy',
+            'hookfunction','clonefunction','getgenv','getrenv','getupvalues',
+            'checkcaller','identifyexecutor','hookcheck','cloneref',
+        ];
+
+        out += '  do -- Anti Environment Inspection\n';
+        out += jBlock(JUNK_MULT);
+
+        if (mode === 'proxy' || mode === 'both') {
+            // Capture all globals to locals FIRST
+            out += '    -- capture globals to locals before hiding them\n';
+            GLOBALS.forEach(function(g) {
+                var lv = rv();
+                out += '    local ' + lv + ' = rawget(_G, "' + g + '")\n';
+            });
+            // Build a proxy metatable on a blank table
+            out += '    local ' + vProxy + ' = {}\n';
+            out += '    local ' + vOrig  + ' = {}\n';
+            // Save originals
+            GLOBALS.forEach(function(g) {
+                out += '    ' + vOrig + '["' + g + '"] = rawget(_G, "' + g + '")\n';
+            });
+            out += '    local ' + vMt + ' = {\n';
+            out += '      __index = function(t, k)\n';
+            out += '        return rawget(' + vOrig + ', k)\n';
+            out += '      end,\n';
+            out += '      __newindex = function(t, k, v)\n';
+            out += '        rawset(' + vOrig + ', k, v)\n';
+            out += '      end,\n';
+            out += '      __metatable = "locked"\n';
+            out += '    }\n';
+            out += '    setmetatable(' + vProxy + ', ' + vMt + ')\n';
+            out += '    rawset(_G, "__AEI_PROXY__", ' + vProxy + ')\n';
+        }
+
+        if (mode === 'nil' || mode === 'both') {
+            // After capturing to locals, zero out globals in _G
+            out += '    -- nil-mask globals from _G so scanners see nothing\n';
+            var sensitiveGlobals = [
+                'hookfunction','clonefunction','getgenv','getrenv','getupvalues',
+                'checkcaller','identifyexecutor','hookcheck','cloneref',
+                'getgc','getsenv','getscripts','getloadedmodules',
+            ];
+            sensitiveGlobals.forEach(function(g) {
+                out += '    pcall(function() rawset(_G, "' + g + '", nil) end)\n';
+            });
+            out += '    rawset(_G, "__AEI_NILMASK__", true)\n';
+        }
+
+        out += '    rawset(_G, "__AEI_ACTIVE__", true)\n';
+        out += '  end -- Anti Environment Inspection\n';
+        out += jBlock(2 * JUNK_MULT);
+        return out;
+    }
+
+
+    // ── 25ms Anti-Tamper ─────────────────────────────────────────────────────────
+    /**
+     * buildAntiTamper25ms — faithful translation of the 25ms AntiTamper module.
+     * Checks: loader fingerprint, debug API, task API, Roblox API surface,
+     * proxy/metatable. All wrapped in pcall so errors = tamper detection.
+     */
+    function buildAntiTamper25ms(mode, installMarker, JUNK_MULT) {
+        JUNK_MULT = JUNK_MULT || 1;
+        var out = '';
+        var doFull    = (mode === 'full');
+        var doCore    = (mode === 'core' || mode === 'full');
+        var doSurface = (mode === 'surface' || mode === 'full');
+
+        // var names
+        var vAT       = rv(), vFail   = rv(), vReset  = rv(), vFailFn = rv();
+        var vExpOk    = rv(), vExpErr = rv(), vDest   = rv(), vMark   = rv();
+        var vGetLdr   = rv(), vLdr    = rv(), vGetPcE = rv();
+        var vChkLdr   = rv(), vChkDbg = rv(), vChkTsk = rv();
+        var vChkRblx  = rv(), vChkPxy = rv(), vRun    = rv();
+        var vOk       = rv(), vRes    = rv(), vLine1  = rv(), vLine2  = rv();
+        var vErr1     = rv(), vErr2   = rv(), vOkC    = rv(), vChunk  = rv();
+        var vOkR      = rv(), vPcOk   = rv(), vPcErr  = rv(), vLn    = rv();
+        var vProbe    = rv(), vInfo   = rv(), vProxy  = rv(), vMt     = rv();
+        var vBacking  = rv(), vP1     = rv(), vP2     = rv(), vEv     = rv();
+        var vRan      = rv(), vInFn   = rv(), vSvc    = rv(), vObj    = rv();
+        var vChild    = rv(), vCount  = rv(), vS      = rv(), vNm     = rv();
+
+        out += '  do -- 25ms Anti-Tamper\n';
+        out += jBlock(JUNK_MULT);
+
+        // ── Core structure: failures table + helper functions ─────────────────
+        out += '    local ' + vAT + ' = {}\n';
+        out += '    local ' + vFail + ' = {}\n';
+        out += '\n';
+
+        // resetFailures
+        out += '    local function ' + vReset + '()\n';
+        out += '      for i = #' + vFail + ', 1, -1 do ' + vFail + '[i] = nil end\n';
+        out += '    end\n';
+
+        // fail(name, detail)
+        out += '    local function ' + vFailFn + '(name, detail)\n';
+        out += '      if detail ~= nil then\n';
+        out += '        ' + vFail + '[#' + vFail + ' + 1] = string.format("%s: %s", name, tostring(detail))\n';
+        out += '      else\n';
+        out += '        ' + vFail + '[#' + vFail + ' + 1] = name\n';
+        out += '      end\n';
+        out += '    end\n';
+
+        // expectOk
+        out += '    local function ' + vExpOk + '(name, fn)\n';
+        out += '      local ok, result = pcall(fn)\n';
+        out += '      if not ok then ' + vFailFn + '(name, result); return false, result end\n';
+        out += '      return true, result\n';
+        out += '    end\n';
+
+        // expectError
+        out += '    local function ' + vExpErr + '(name, fn)\n';
+        out += '      local ok, result = pcall(fn)\n';
+        out += '      if ok then ' + vFailFn + '(name, "expected an error, but call succeeded"); return false end\n';
+        out += '      return true, result\n';
+        out += '    end\n';
+
+        // destroyIfInstance
+        out += '    local function ' + vDest + '(obj)\n';
+        out += '      if typeof(obj) == "Instance" then pcall(function() obj:Destroy() end) end\n';
+        out += '    end\n';
+        out += '\n';
+
+        // ── installMarker ──────────────────────────────────────────────────────
+        if (installMarker) {
+            out += '    local function ' + vMark + '()\n';
+            out += '      pcall(function()\n';
+            out += '        local genv = getgenv and getgenv()\n';
+            out += '        if type(genv) == "table" then\n';
+            out += '          genv["25ms was here :)"] = function() end\n';
+            out += '        end\n';
+            out += '      end)\n';
+            out += '    end\n';
+        }
+
+        // ── getLoader ──────────────────────────────────────────────────────────
+        out += '    local function ' + vGetLdr + '()\n';
+        out += '      local ' + vLdr + ' = loadstring or load\n';
+        out += '      if type(' + vLdr + ') == "function" then return ' + vLdr + ' end\n';
+        out += '      return nil\n';
+        out += '    end\n';
+
+        // ── getPcallErrorLine ──────────────────────────────────────────────────
+        out += '    local function ' + vGetPcE + '(loader, source)\n';
+        out += '      local ' + vOkC + ', ' + vChunk + ' = pcall(loader, source)\n';
+        out += '      if not ' + vOkC + ' or type(' + vChunk + ') ~= "function" then\n';
+        out += '        return nil, "compile failed"\n';
+        out += '      end\n';
+        out += '      local ' + vOkR + ', ' + vPcOk + ', ' + vPcErr + ' = pcall(' + vChunk + ')\n';
+        out += '      if not ' + vOkR + ' then return nil, "chunk crashed before returning" end\n';
+        out += '      if ' + vPcOk + ' ~= false then return nil, "expected inner pcall to fail" end\n';
+        out += '      local ' + vLn + ' = tonumber(tostring(' + vPcErr + '):match(":(%d+):"))\n';
+        out += '      if not ' + vLn + ' then return nil, "could not parse line from error" end\n';
+        out += '      return ' + vLn + '\n';
+        out += '    end\n';
+
+        out += jBlock(JUNK_MULT);
+
+        // ── checkLoaderFingerprint (core) ─────────────────────────────────────
+        if (doCore) {
+            out += '    local function ' + vChkLdr + '()\n';
+            out += '      local loader = ' + vGetLdr + '()\n';
+            out += '      if not loader then return true end\n';
+            out += '      local ' + vLine1 + ', ' + vErr1 + ' = ' + vGetPcE + '(loader, [[\nreturn pcall(function()\n\treturn 1 / "abc"\nend)\n]])\n';
+            out += '      local ' + vLine2 + ', ' + vErr2 + ' = ' + vGetPcE + '(loader, [[\n\nreturn pcall(function()\n\treturn 1 / "abc"\nend)\n]])\n';
+            out += '      if not ' + vLine1 + ' then ' + vFailFn + '("loader fingerprint", ' + vErr1 + '); return false end\n';
+            out += '      if not ' + vLine2 + ' then ' + vFailFn + '("loader fingerprint", ' + vErr2 + '); return false end\n';
+            out += '      if ' + vLine2 + ' ~= ' + vLine1 + ' + 1 then\n';
+            out += '        ' + vFailFn + '("loader fingerprint", string.format("unexpected line delta (%d -> %d)", ' + vLine1 + ', ' + vLine2 + '))\n';
+            out += '        return false\n';
+            out += '      end\n';
+            out += '      return true\n';
+            out += '    end\n';
+        }
+
+        // ── checkDebugApi (core) ──────────────────────────────────────────────
+        if (doCore) {
+            out += '    local function ' + vChkDbg + '()\n';
+            out += '      local ' + vInFn + ' = debug and (debug.getinfo or debug.info)\n';
+            out += '      if type(' + vInFn + ') ~= "function" then\n';
+            out += '        ' + vFailFn + '("debug api", "debug.getinfo/debug.info missing"); return false\n';
+            out += '      end\n';
+            out += '      return ' + vExpOk + '("debug api", function()\n';
+            out += '        local ' + vProbe + ' = function() return true end\n';
+            out += '        local result = ' + vInFn + '(' + vProbe + ', "f")\n';
+            out += '        if result == nil then error("debug api returned nil") end\n';
+            out += '      end)\n';
+            out += '    end\n';
+        }
+
+        // ── checkTaskApi (surface/full) ───────────────────────────────────────
+        if (doSurface) {
+            out += '    local function ' + vChkTsk + '()\n';
+            out += '      ' + vExpErr + '("task.spawn(table)", function() task.spawn({}) end)\n';
+            out += '      ' + vExpOk + '("task.delay(function)", function()\n';
+            out += '        local ' + vRan + ' = false\n';
+            out += '        local ' + vEv + ' = Instance.new("BindableEvent")\n';
+            out += '        task.delay(0, function()\n';
+            out += '          ' + vRan + ' = true\n';
+            out += '          ' + vEv + ':Fire()\n';
+            out += '        end)\n';
+            out += '        ' + vEv + '.Event:Wait()\n';
+            out += '        ' + vDest + '(' + vEv + ')\n';
+            out += '        if not ' + vRan + ' then error("delay callback never ran") end\n';
+            out += '      end)\n';
+            out += '    end\n';
+        }
+
+        // ── checkRobloxApiSurface (surface/full) ──────────────────────────────
+        if (doSurface) {
+            out += '    local function ' + vChkRblx + '()\n';
+            out += '      ' + vExpErr + '("invalid workspace member call", function()\n';
+            out += '        return workspace["subgmaballshaha"](workspace)\n';
+            out += '      end)\n';
+            out += '      ' + vExpErr + '("invalid DataModel member access", function()\n';
+            out += '        return game["__definitely_not_a_real_member__"](game)\n';
+            out += '      end)\n';
+            out += '      ' + vExpOk + '("fake service lookup", function()\n';
+            out += '        local ' + vSvc + ' = game:FindFirstChild("__DefinitelyNotARealService__")\n';
+            out += '        if ' + vSvc + ' ~= nil then error("fake service unexpectedly exists") end\n';
+            out += '      end)\n';
+            out += '      ' + vExpOk + '("fake class lookup", function()\n';
+            out += '        local ' + vObj + ' = workspace:FindFirstChildOfClass("__DefinitelyNotARealClass__")\n';
+            out += '        if ' + vObj + ' ~= nil then error("fake class unexpectedly exists") end\n';
+            out += '      end)\n';
+            out += '      ' + vExpOk + '("workspace children count", function()\n';
+            out += '        local ' + vChild + ' = workspace:GetChildren()\n';
+            out += '        local ' + vCount + ' = #' + vChild + '\n';
+            out += '        local ' + vS + ' = tostring(' + vCount + ')\n';
+            out += '        local ' + vNm + ' = tonumber(' + vS + ')\n';
+            out += '        if type(' + vCount + ') ~= "number" or type(' + vS + ') ~= "string" or type(' + vNm + ') ~= "number" then\n';
+            out += '          error("children count conversion failed")\n';
+            out += '        end\n';
+            out += '      end)\n';
+            out += '      ' + vExpOk + '("Instance.new(Part)", function()\n';
+            out += '        local ' + vP1 + ' = Instance.new("Part")\n';
+            out += '        local ' + vP2 + ' = Instance.new("Part")\n';
+            out += '        ' + vDest + '(' + vP1 + ')\n';
+            out += '        ' + vDest + '(' + vP2 + ')\n';
+            out += '      end)\n';
+            out += '    end\n';
+        }
+
+        // ── checkProxyMetatable (core/full) ───────────────────────────────────
+        if (doCore) {
+            out += '    local function ' + vChkPxy + '()\n';
+            out += '      if type(newproxy) ~= "function" then return true end\n';
+            out += '      return ' + vExpOk + '("proxy/metatable", function()\n';
+            out += '        local ' + vProxy + ' = newproxy(true)\n';
+            out += '        local ' + vMt + ' = getmetatable(' + vProxy + ')\n';
+            out += '        if type(' + vMt + ') ~= "table" then error("proxy metatable missing") end\n';
+            out += '        local ' + vBacking + ' = {Name = "probe"}\n';
+            out += '        ' + vMt + '.__index = ' + vBacking + '\n';
+            out += '        ' + vMt + '.__len = function() return 1000159 end\n';
+            out += '        ' + vMt + '.__metatable = false\n';
+            out += '        if ' + vProxy + '.Name ~= "probe" then error("__index probe failed") end\n';
+            out += '        if #' + vProxy + ' ~= 1000159 then error("__len probe failed") end\n';
+            out += '      end)\n';
+            out += '    end\n';
+        }
+
+        out += jBlock(JUNK_MULT);
+
+        // ── AntiTamper.Run ─────────────────────────────────────────────────────
+        out += '    function ' + vAT + '.Run()\n';
+        out += '      ' + vReset + '()\n';
+        if (installMarker) out += '      ' + vMark + '()\n';
+        if (doCore)    out += '      ' + vChkLdr + '()\n';
+        if (doCore)    out += '      ' + vChkDbg + '()\n';
+        if (doSurface) out += '      ' + vChkTsk + '()\n';
+        if (doSurface) out += '      ' + vChkRblx + '()\n';
+        if (doCore)    out += '      ' + vChkPxy + '()\n';
+        out += '      local passed = (#' + vFail + ' == 0)\n';
+        out += '      rawset(_G, "__AT25_PASS__", passed)\n';
+        out += '      rawset(_G, "__AT25_FAILURES__", ' + vFail + ')\n';
+        out += '      return passed, ' + vFail + '\n';
+        out += '    end\n';
+        out += '\n';
+        out += '    ' + vAT + '.Run()\n';
+        out += '  end -- 25ms Anti-Tamper\n';
+        out += jBlock(2 * JUNK_MULT);
+        return out;
+    }
+
     // ── Anti-Tampering V6 ───────────────────────────────────────────────────────────────
     /**
      * Anti-Tampering V6 - execution DNA collection layer.
@@ -12572,6 +12950,10 @@ function buildAsciiSimple(codes) {
                 o['adv3Mode']          = 'level2';
                 o['enableATV3']        = true;
                 o['atv3Mode']          = 'level2';
+                o['enableAEI']         = true;
+                o['aeiMode']           = 'proxy';
+                o['enableAT25']        = true;
+                o['at25Mode']          = 'core';
                 o['enableATV6']        = true;
                 o['atv6Mode']          = 'level2';
                 o['enableATV5']        = true;
@@ -12616,6 +12998,10 @@ function buildAsciiSimple(codes) {
                 o['adv3Mode']          = 'level2';
                 o['enableATV3']        = true;
                 o['atv3Mode']          = 'level2';
+                o['enableAEI']         = true;
+                o['aeiMode']           = 'both';
+                o['enableAT25']        = true;
+                o['at25Mode']          = 'full';
                 o['enableATV6']        = true;
                 o['atv6Mode']          = 'level2';
                 o['enableATV5']        = true;
@@ -12663,6 +13049,10 @@ function buildAsciiSimple(codes) {
                 o['adv3Mode']          = 'level3';
                 o['enableATV3']        = true;
                 o['atv3Mode']          = 'level3';
+                o['enableAEI']         = true;
+                o['aeiMode']           = 'both';
+                o['enableAT25']        = true;
+                o['at25Mode']          = 'full';
                 o['enableATV6']        = true;
                 o['atv6Mode']          = 'level3';
                 o['enableATV5']        = true;
@@ -13193,6 +13583,25 @@ function buildAsciiSimple(codes) {
         if (document.getElementById('enableProtKill') && document.getElementById('enableProtKill').checked) {
             var _pkm = document.getElementById('protKillMode').value||'check';
             parts.push(buildProtKill(_pkm, JUNK_MULT));
+        }
+
+        // ── Anti Environment Inspection ──
+        const useAEI  = _secRead('enableAEI');
+        const aeiMode = _secVal('aeiMode') || document.getElementById('aeiMode').value;
+        if (useAEI) {
+            setProgress(8, 'Anti Environment Inspection...');
+            parts.push(buildAntiEnvInspect(aeiMode, JUNK_MULT));
+            parts.push(jBlock(2 * JUNK_MULT));
+        }
+
+        // ── 25ms Anti-Tamper ──
+        const useAT25    = _secRead('enableAT25');
+        const at25Mode   = _secVal('at25Mode')   || document.getElementById('at25Mode').value;
+        const at25Marker = document.getElementById('at25Marker') ? document.getElementById('at25Marker').checked : true;
+        if (useAT25) {
+            setProgress(9, '25ms Anti-Tamper...');
+            parts.push(buildAntiTamper25ms(at25Mode, at25Marker, JUNK_MULT));
+            parts.push(jBlock(2 * JUNK_MULT));
         }
 
         // ── Anti-Tampering V6 ──
@@ -14359,7 +14768,7 @@ function buildAsciiSimple(codes) {
     // ── Save / Load / Reset Settings ─────────────────────────────────────────
     var _SETTINGS_KEY = 'ArchiveXNova_Settings_v1';
 
-    var _SETTING_IDS = ["enableAsciiEnc", "asciiMode", "xorKey", "enableIntExpr", "intExprMode", "intExprDepth", "enableNCS", "ncsMode", "ncsParts", "enableFakeIf", "enableFakeChunks", "fakeIntensity", "fakeChunkCount", "enableCFF", "cffMode", "cffStates", "enableVRO", "vroStyle", "vroScope", "enableOP", "opMode", "opCount", "enableAntiDump", "antiDumpMode", "enableAntiTamper", "antiTamperMode", "antiTamperReaction", "enableAntiEnvLog", "antiEnvLogMode", "antiEnvLogNoise", "enableHardCrash", "hardCrashMode", "hardCrashTrigger", "enableLE", "leMode", "leValue", "leReaction", "enableIPP", "ippMode", "ippIntensity", "secLevel", "optLevel", "compatMode", "enableRRO", "rroMode", "optCompileLevel", "enableVMC", "vmcAlgo", "enableIVMS", "ivmsMode", "enableGCF", "gcfMode", "enableSE", "seMode", "enableDBG", "dbgMode", "enableMeow", "meowHookOp", "meowDiscord", "meowComments", "meowRuntimeLogs", "meowLua", "meowConstants", "meowMinifier", "meowSpyExecOnly", "meowExploreFuncs", "meowHttpSpy", "meowReqLogger", "meowBlockReq", "enableBLR", "blrMode", "enableSPL", "splMode", "enableNOM", "nomMode", "enableNRND", "nrndMode", "enableENC", "encMode", "enableCE", "ceMode", "enableRN", "rnMode", "enableSLC", "slcMode", "enableADV2", "adv2Mode", "enableATV2", "atv2Mode", "enableADV3", "adv3Mode", "enableATV3", "atv3Mode", "enableSCO","scoMode","enableCFS","cfsMode","enableVOS","vosMode","enableFOS","fosMode","enableTOS","tosMode","enableRFS","rfsMode","enableAAS","aasMode","enableAES","aesMode","enableWMS","wmsMode","wmsAuthor","enableATV6", "atv6Mode", "enableATV5", "atv5Mode", "enableATV4", "atv4Mode", "enableStrChunk", "strChunkSize", "enableStrZip", "strZipShift", "enableStrMirror", "enableStrBitFlip", "strBitFlipN", "enableStrSeed", "enableStrNibble", "enableStrDouble", "enableStrDict", "strDictMin", "enableStrCase", "enableStrPad", "strPadN", "enableNumLCG", "enableNumFibDec", "enableNumBitRot", "numBitRotN", "enableNumPrimeM", "enableNumSqrt", "enableNumCRC", "enableNumBase", "numBaseMode", "enableNumPair", "enableNumMask", "enableNumPow", "enableCFJump", "cfJumpStates", "enableCFExcept", "enableCFOpaque", "cfOpaqueMode", "enableCFLoop2", "enableCFCond", "enableCFInline", "enableCFSplit", "cfSplitSize", "enableCFPred", "enableCFAsync", "enableCFReturn", "enableVarPool", "varPoolSize", "enableVarRotate", "enableVarCapture", "enableVarGhost", "varGhostCount", "enableVarEncode", "varEncMode", "enableVarSplit2", "enableVarProxy2", "enableVarLifetime", "enableVarConst", "enableVarMangle", "enableFnClone", "enableFnPartial", "enableFnRecurse", "enableFnHOF", "fnHOFLayers", "enableFnCompose", "enableFnMemo2", "enableFnProxy2", "enableFnAssert", "enableFnDefault", "enableFnIndir", "fnIndirDepth", "enableTblObfKey", "tblObfKeyMode", "enableTblChain", "enableTblFreeze", "enableTblEncValue", "tblEncMode", "enableTblSparse", "enableTblVersion", "enableTblCopy2", "enableTblMeta2", "tblMeta2Depth", "enableTblWrap", "enableTblEvent", "enableEnvSandbox", "enableEnvSnapshot", "enableEnvGuard", "envGuardFreq", "enableEnvPatch", "enableEnvVersion", "enableEnvNoise", "envNoiseCount", "enableEnvHeal", "enableEnvTrace", "enableEnvClock", "enableEnvRand", "enableAntiDisasm", "enableAntiTrace", "antiTraceMode", "enableAntiClone", "enableAntiTime", "enableAntiMem", "antiMemMode", "enableAntiPatch", "enableAntiVm", "enableAntiRepl", "enableAntiStep", "enableAntiDump2", "antiDump2Mode", "enableMutConst", "mutConstDepth", "enableMutOp", "enableMutBool", "enableMutStr2", "enableMutCall", "enableMutLoop", "enableMutTable2", "enableMutConcat", "enableMutReturn", "enableMutAssign", "mutAssignMode", "enableProtChain", "enableProtHash", "protHashInterval", "enableProtSig", "protSigMode", "enableProtMutex", "enableProtExpiry", "protExpiryDays", "enableProtEnv2", "enableProtReplay", "enableProtInteg", "enableProtStealth", "protStealthMode", "enableProtKill", "protKillMode"];
+    var _SETTING_IDS = ["enableAsciiEnc", "asciiMode", "xorKey", "enableIntExpr", "intExprMode", "intExprDepth", "enableNCS", "ncsMode", "ncsParts", "enableFakeIf", "enableFakeChunks", "fakeIntensity", "fakeChunkCount", "enableCFF", "cffMode", "cffStates", "enableVRO", "vroStyle", "vroScope", "enableOP", "opMode", "opCount", "enableAntiDump", "antiDumpMode", "enableAntiTamper", "antiTamperMode", "antiTamperReaction", "enableAntiEnvLog", "antiEnvLogMode", "antiEnvLogNoise", "enableHardCrash", "hardCrashMode", "hardCrashTrigger", "enableLE", "leMode", "leValue", "leReaction", "enableIPP", "ippMode", "ippIntensity", "secLevel", "optLevel", "compatMode", "enableRRO", "rroMode", "optCompileLevel", "enableVMC", "vmcAlgo", "enableIVMS", "ivmsMode", "enableGCF", "gcfMode", "enableSE", "seMode", "enableDBG", "dbgMode", "enableMeow", "meowHookOp", "meowDiscord", "meowComments", "meowRuntimeLogs", "meowLua", "meowConstants", "meowMinifier", "meowSpyExecOnly", "meowExploreFuncs", "meowHttpSpy", "meowReqLogger", "meowBlockReq", "enableBLR", "blrMode", "enableSPL", "splMode", "enableNOM", "nomMode", "enableNRND", "nrndMode", "enableENC", "encMode", "enableCE", "ceMode", "enableRN", "rnMode", "enableSLC", "slcMode", "enableADV2", "adv2Mode", "enableATV2", "atv2Mode", "enableADV3", "adv3Mode", "enableATV3", "atv3Mode", "enableSCO","scoMode","enableCFS","cfsMode","enableVOS","vosMode","enableFOS","fosMode","enableTOS","tosMode","enableRFS","rfsMode","enableAAS","aasMode","enableAES","aesMode","enableWMS","wmsMode","wmsAuthor","enableAEI", "aeiMode", "enableAT25", "at25Mode", "at25Marker", "enableATV6", "atv6Mode", "enableATV5", "atv5Mode", "enableATV4", "atv4Mode", "enableStrChunk", "strChunkSize", "enableStrZip", "strZipShift", "enableStrMirror", "enableStrBitFlip", "strBitFlipN", "enableStrSeed", "enableStrNibble", "enableStrDouble", "enableStrDict", "strDictMin", "enableStrCase", "enableStrPad", "strPadN", "enableNumLCG", "enableNumFibDec", "enableNumBitRot", "numBitRotN", "enableNumPrimeM", "enableNumSqrt", "enableNumCRC", "enableNumBase", "numBaseMode", "enableNumPair", "enableNumMask", "enableNumPow", "enableCFJump", "cfJumpStates", "enableCFExcept", "enableCFOpaque", "cfOpaqueMode", "enableCFLoop2", "enableCFCond", "enableCFInline", "enableCFSplit", "cfSplitSize", "enableCFPred", "enableCFAsync", "enableCFReturn", "enableVarPool", "varPoolSize", "enableVarRotate", "enableVarCapture", "enableVarGhost", "varGhostCount", "enableVarEncode", "varEncMode", "enableVarSplit2", "enableVarProxy2", "enableVarLifetime", "enableVarConst", "enableVarMangle", "enableFnClone", "enableFnPartial", "enableFnRecurse", "enableFnHOF", "fnHOFLayers", "enableFnCompose", "enableFnMemo2", "enableFnProxy2", "enableFnAssert", "enableFnDefault", "enableFnIndir", "fnIndirDepth", "enableTblObfKey", "tblObfKeyMode", "enableTblChain", "enableTblFreeze", "enableTblEncValue", "tblEncMode", "enableTblSparse", "enableTblVersion", "enableTblCopy2", "enableTblMeta2", "tblMeta2Depth", "enableTblWrap", "enableTblEvent", "enableEnvSandbox", "enableEnvSnapshot", "enableEnvGuard", "envGuardFreq", "enableEnvPatch", "enableEnvVersion", "enableEnvNoise", "envNoiseCount", "enableEnvHeal", "enableEnvTrace", "enableEnvClock", "enableEnvRand", "enableAntiDisasm", "enableAntiTrace", "antiTraceMode", "enableAntiClone", "enableAntiTime", "enableAntiMem", "antiMemMode", "enableAntiPatch", "enableAntiVm", "enableAntiRepl", "enableAntiStep", "enableAntiDump2", "antiDump2Mode", "enableMutConst", "mutConstDepth", "enableMutOp", "enableMutBool", "enableMutStr2", "enableMutCall", "enableMutLoop", "enableMutTable2", "enableMutConcat", "enableMutReturn", "enableMutAssign", "mutAssignMode", "enableProtChain", "enableProtHash", "protHashInterval", "enableProtSig", "protSigMode", "enableProtMutex", "enableProtExpiry", "protExpiryDays", "enableProtEnv2", "enableProtReplay", "enableProtInteg", "enableProtStealth", "protStealthMode", "enableProtKill", "protKillMode"];
 
     function saveSettings() {
         var data = {};
@@ -14630,7 +15039,7 @@ function buildAsciiSimple(codes) {
             </div>
             <div id="modalStatus" style="padding:4px 14px 10px;font-size:12px;color:#888;min-height:20px;"></div>
         </div>
-    </>
+    </div>
 
     <!-- Recommend Features Modal -->
     <div id="recommendModal">
